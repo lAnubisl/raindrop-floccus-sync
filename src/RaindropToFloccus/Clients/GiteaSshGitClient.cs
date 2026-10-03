@@ -49,7 +49,6 @@ public sealed class GiteaSshGitClient : IGitRepositoryClient
         try
         {
             await InitializeCoreAsync(cancellationToken);
-            _logger.Info("Fetching the latest Git repository state.");
             await RunGitAsync(
                 "fetch",
                 ["fetch", "--prune", "origin", $"+refs/heads/{BranchName}:refs/remotes/origin/{BranchName}"],
@@ -154,7 +153,6 @@ public sealed class GiteaSshGitClient : IGitRepositoryClient
         try
         {
             await InitializeCoreAsync(cancellationToken);
-            _logger.Info("Pushing synchronization changes to Gitea.");
             await RunGitAsync(
                 "push main",
                 ["push", "origin", $"{BranchName}:{BranchName}"],
@@ -179,7 +177,6 @@ public sealed class GiteaSshGitClient : IGitRepositoryClient
         try
         {
             await InitializeCoreAsync(cancellationToken);
-            _logger.Info("Pushing synchronization changes with a Git revision lease.");
             var push = await RunGitAllowingExitCodesAsync(
                 "push synchronization files with revision lease",
                 ["push", "--porcelain", $"--force-with-lease=refs/heads/{BranchName}:{expectedRemoteRevision}",

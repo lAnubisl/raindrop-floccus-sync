@@ -28,7 +28,6 @@ public sealed class SynchronizationScheduler : ISynchronizationScheduler
             while (true)
             {
                 await RunCycleAsync(cancellationToken);
-                _logger.Info($"Next synchronization is scheduled in {_configurationProvider.SynchronizationInterval}.");
                 await Task.Delay(_configurationProvider.SynchronizationInterval, cancellationToken);
             }
         }
@@ -40,7 +39,6 @@ public sealed class SynchronizationScheduler : ISynchronizationScheduler
 
     private async Task RunCycleAsync(CancellationToken cancellationToken)
     {
-        _logger.Info("Synchronization cycle started.");
         for (var retryAttempt = 0; ; retryAttempt++)
         {
             try
@@ -48,8 +46,9 @@ public sealed class SynchronizationScheduler : ISynchronizationScheduler
                 await _synchronizationService.SynchronizeAsync(cancellationToken);
                 _healthStatusProvider.MarkHealthy();
                 _logger.Info(retryAttempt == 0
-                    ? "Synchronization cycle completed."
-                    : $"Synchronization cycle completed after {retryAttempt} retry attempt(s).");
+                    ? $"Synchronization cycle completed. Next synchronization in {_configurationProvider.SynchronizationInterval}."
+                    : $"Synchronization cycle completed after {retryAttempt} retry attempt(s). "
+                        + $"Next synchronization in {_configurationProvider.SynchronizationInterval}.");
                 return;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

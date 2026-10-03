@@ -100,6 +100,8 @@ When the service becomes `healthy`, confirm that `.raindrop-sync/state.json` was
 
 The next cycle starts `SYNC_INTERVAL` after the previous cycle finishes, so cycles never overlap. Temporary API, network, and Git failures are retried after `RETRY_INTERVAL`. After the retry limit is exhausted, the service stays running and waits for the next scheduled cycle.
 
+A successful cycle without changes logs one completion message with the next synchronization interval. Cycles with changes also log synchronization details and confirmed folder and bookmark changes. Warnings, errors, and recovery messages remain visible.
+
 Changes made only in Raindrop are written to XBEL and Git. Changes made only in XBEL are applied to Raindrop. Git wins conflicting changes and change-versus-delete conflicts. Root-level XBEL bookmarks map to Raindrop `Unsorted`; Trash is excluded from synchronization.
 
 Before applying changes, the service fetches the latest `main`. A concurrent Floccus commit causes the service to reload the branch and recalculate instead of overwriting remote history.

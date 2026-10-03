@@ -87,8 +87,6 @@ public sealed class GitToRaindropInitializationService : IInitialSynchronization
         {
             _logger.Info("Recovered and pushed an initialization state left by an interrupted finalization.");
         }
-
-        _logger.Info("A valid synchronization state already exists; initial import is not required.");
     }
 
     private async Task VerifyImportSourceUnchangedAsync(string sourceRevision, CancellationToken cancellationToken)

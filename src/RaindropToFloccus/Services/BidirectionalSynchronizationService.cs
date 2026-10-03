@@ -145,7 +145,6 @@ public sealed class BidirectionalSynchronizationService : ISynchronizationServic
         var comparison = _comparer.Compare(state, document, collections, bookmarks);
         if (!HasChanges(comparison))
         {
-            _logger.Info("Both endpoints match the synchronized snapshots; no changes are required.");
             return null;
         }
 
