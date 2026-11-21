@@ -1,0 +1,10 @@
+/var/log/raindrop-floccus-sync/sync.log {
+    weekly
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 raindrop-floccus-sync raindrop-floccus-sync
+    su raindrop-floccus-sync raindrop-floccus-sync
+}

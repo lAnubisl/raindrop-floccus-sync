@@ -1,0 +1,3 @@
+SHELL=/bin/sh
+PATH=/usr/local/bin:/usr/bin:/bin
+0 * * * * raindrop-floccus-sync /opt/raindrop-floccus-sync/run-sync >> /var/log/raindrop-floccus-sync/sync.log 2>&1

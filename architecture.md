@@ -2,29 +2,39 @@
 
 ## Overview
 
-Raindrop.io ↔ Floccus Sync is a .NET 10 worker hosted in a Docker container. It synchronizes a Raindrop account with the root-level `bookmarks.xbel` file on the `main` branch of a Gitea repository.
+Raindrop.io ↔ Floccus Sync is a Go console worker invoked by cron, succeeding the .NET Docker worker. It synchronizes a Raindrop account with the root-level `bookmarks.xbel` file on the `main` branch of a Gitea repository.
 
 ```text
-Raindrop API ↔ .NET worker ↔ Git over SSH ↔ bookmarks.xbel ↔ Floccus
+Raindrop API ↔ Go worker ↔ Git over SSH ↔ bookmarks.xbel ↔ Floccus
 ```
 
-The worker owns the scheduling loop; no cron process is used. Git is accessed through the installed command-line client over SSH, and Raindrop is accessed with a personal API token.
+Each invocation performs one synchronization attempt and exits. Cron owns scheduling, subsequent attempts, and overlap prevention. Git is accessed through the installed command-line client over SSH, and Raindrop is accessed with a personal API token.
 
 The repository contains two synchronization files:
 
 - `/bookmarks.xbel` — the Floccus bookmark tree;
 - `/.raindrop-sync/state.json` — the last fully reconciled state and identity mappings.
 
-A local write-ahead journal is stored at `.git/raindrop-sync-pending.json` in the persistent working volume. It is never committed.
+A local write-ahead journal is stored at `.git/raindrop-sync-pending.json` in the persistent working directory. It is never committed.
 
 ## Components
 
-- `Program.cs` configures dependency injection, the worker, and the health endpoint.
-- `Clients/` contains the Raindrop HTTP client and Gitea SSH/Git adapter.
-- `Helpers/` contains configuration, logging, command execution, XBEL/state serialization, repository storage, SSH setup, and journal persistence.
-- `Models/` contains immutable synchronization, API, XBEL, and recovery contracts.
-- `Services/` contains initialization, comparison, planning, application, scheduling, and health state.
-- `Interfaces/` defines the boundaries between these components.
+- `src/go/cmd/raindrop-to-floccus` composes dependencies, handles shutdown signals, and returns the invocation's exit status.
+- `internal/clients` contains the Raindrop HTTP client and Gitea SSH/Git adapter.
+- `internal/helpers` contains configuration, logging, command execution, XBEL/state serialization, repository storage, SSH setup, and journal persistence.
+- `internal/models` contains synchronization, API, identity, and recovery contracts.
+- `internal/services` contains initialization, comparison, planning, journaled application, and the single-run worker.
+- `internal/interfaces` defines injected component boundaries.
+
+The Go application uses the standard library and installed Git/OpenSSH tools. It has no Docker or .NET dependency, HTTP health endpoint, or internal scheduling/retry loop.
+
+## .NET handover
+
+The .NET service is the predecessor and must be stopped before Go takes over. The version-1 state file is shared without conversion: Go continues the existing UUID mappings, endpoint snapshots, and generation. An unchanged first Go invocation does not initialize the account, rewrite state, or advance the generation.
+
+Go uses the existing clone, sibling `.ssh/gitea_sync_key` and `.ssh/known_hosts`, and `.git/raindrop-sync-pending.json`. The regular version-1 journal wire format is the .NET contract, including nullable `raindropId` values in pending plan mappings and the SHA-256 envelope. Confirmed pending writes and prepared finalization can resume directly in Go. Unknown in-flight outcomes remain blocked without changing the journal.
+
+Stop .NET before the handover and preserve the complete persistent clone, including local recovery files. A fresh clone cannot recover a journal left in the old volume. See [the migration procedure](README.md#migrate-from-net-to-go) and [Go configuration](src/go/README.md).
 
 ## Synchronization scope
 
@@ -41,7 +51,7 @@ Root-level XBEL bookmarks map to the Raindrop `Unsorted` collection. Raindrop Tr
 
 The service never deduplicates by title or URL. Duplicate URLs, duplicate folder names, and identical sibling folders remain independent entities.
 
-Each logical folder and bookmark has a stable UUID. The state file maps that UUID to an XBEL numeric ID and a Raindrop numeric ID. Folder and bookmark UUIDs are distinct types. New Raindrop items receive unused XBEL IDs above both the current Floccus `highestId` value and the IDs recorded in state.
+Each logical folder and bookmark has a stable UUID. The state file maps that UUID to an XBEL numeric ID and a Raindrop numeric ID. Folder and bookmark identities have separate mapping collections. New Raindrop items receive unused XBEL IDs above both the current Floccus `highestId` value and the IDs recorded in state.
 
 An item known to the previous state but missing from a current source is a deletion. An unknown source-specific ID is a new item. Titles and URLs are never used as identity keys.
 
@@ -63,7 +73,7 @@ Git is the sole source of truth during initialization:
 
 Bookmarks are created individually because the Raindrop batch response does not provide a reliable positional identity mapping and duplicates are valid.
 
-If initialization stops before valid state is written, the next run repeats the complete replacement. If state was written but not committed or pushed, the next run validates it and finishes the Git operation without clearing Raindrop again.
+Initialization mutations use the same write-ahead journal as regular synchronization. A later invocation resumes durably confirmed operations; an unknown write outcome requires manual recovery. If state was prepared or written but not committed or pushed, the journal allows finalization without repeating API writes. If Git advances during initialization, the worker recalculates from the new source before proceeding.
 
 ## Reconciliation
 
@@ -134,7 +144,7 @@ The serializer rejects unknown or duplicate JSON properties, invalid types, empt
 
 ## Journal and crash recovery
 
-The local journal is a strict versioned document protected by a SHA-256 checksum and written with a temporary file, disk flush, and atomic rename. It records the base Git revision and files, the complete plan, the expected Raindrop snapshot, confirmed IDs, any in-flight operation, and the prepared final state.
+The local journal is a strict versioned document protected by a SHA-256 checksum and written with a temporary file, disk flush, and atomic rename. Regular synchronization reads and writes the existing .NET version-1 contract. Initialization uses a version-2 wrapper in the same file to persist account-clearing progress; .NET did not journal initialization and rejects that newer format. It records the base Git revision and files, the complete plan, the expected Raindrop snapshot, confirmed IDs, any in-flight operation, and the prepared final state.
 
 Before every Raindrop write, the service records its intent. After a confirmed response, it records the returned ID and actual stored value. A restart can continue a confirmed plan without creating the same item again when the source Git revision and Raindrop snapshot are unchanged.
 
@@ -158,18 +168,16 @@ HTTP redirects are disabled and response bodies are capped at 16 MiB. Authentica
 
 Rate-limit responses are delayed until the advertised reset. A rejected `429` write can be retried because the server confirms it was not applied. Other writes are not automatically replayed. Reads observe cancellation immediately; an in-flight write is allowed to reach a response or timeout before cancellation prevents the next operation.
 
-## Scheduling, failures, and shutdown
+## Invocation, failures, and shutdown
 
-The first cycle starts immediately. Later cycles start `SYNC_INTERVAL` after the preceding cycle finishes and therefore never overlap.
+The worker starts one synchronization attempt immediately and exits. Success, including no changes, returns exit code `0`. Configuration errors, synchronization failures, recovery-required conditions, and interruption return exit code `1`. Failures are logged before exit; there is no cycle retry loop. Cron controls subsequent invocations and must prevent overlap against the same account/repository pair.
 
-Retryable Raindrop, Git, network, timeout, server, and unexpected failures are retried up to `MAX_RETRY_ATTEMPTS` after `RETRY_INTERVAL`. A longer server-provided rate-limit delay takes precedence. After retries are exhausted, the worker remains alive and waits for the next scheduled cycle.
+The Raindrop adapter retains request-level rate-limit handling. Recalculating a plan after concurrent Git changes remains part of the same synchronization attempt.
 
-Non-transient Raindrop failures and recovery-required conditions wait for the next scheduled cycle without immediate retries. Missing or invalid XBEL, invalid state, and Raindrop authentication failures are fatal. Invalid configuration prevents startup. A fatal synchronization failure is logged, marks health degraded, and stops the worker.
+Shutdown prevents new operations. An already started bounded write and its journal update are allowed to reach a safe boundary. The next invocation can resume confirmed work from the preserved journal.
 
-Shutdown cancels pending waits and prevents new operations. An already started bounded write and its journal update are allowed to reach a safe boundary.
+## Logging and secrets
 
-## Health, logging, and secrets
+Logs and exit status provide operational monitoring. There is no HTTP listener or health endpoint.
 
-`GET /health` always returns HTTP `200` with `starting`, `healthy`, or `degraded`. A new cycle retains the result of the previous completed cycle. Cancellation is not reported as a failure.
-
-Logs are single-line human-readable messages with UTC timestamps and `Information`, `Warning`, or `Error` levels. They include cycle results, change counts, retries, and fatal reasons. Tokens, private keys, raw Git standard error, and other credentials are never logged.
+Logs are single-line human-readable messages with UTC timestamps and `Information`, `Warning`, or `Error` levels. They include invocation results, plan counts, confirmed writes, and sanitized failure reasons. Tokens, private keys, raw Git standard error, response bodies, and other credentials are never logged.
