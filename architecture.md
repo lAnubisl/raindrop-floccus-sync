@@ -2,7 +2,7 @@
 
 ## Overview
 
-Raindrop.io ↔ Floccus Sync is a Go console worker invoked by cron, succeeding the .NET Docker worker. It synchronizes a Raindrop account with the root-level `bookmarks.xbel` file on the `main` branch of a Gitea repository.
+Raindrop.io ↔ Floccus Sync is a Go console worker invoked by cron. It synchronizes a Raindrop account with the root-level `bookmarks.xbel` file on the `main` branch of a Gitea repository.
 
 ```text
 Raindrop API ↔ Go worker ↔ Git over SSH ↔ bookmarks.xbel ↔ Floccus
@@ -19,22 +19,24 @@ A local write-ahead journal is stored at `.git/raindrop-sync-pending.json` in th
 
 ## Components
 
-- `src/go/cmd/raindrop-to-floccus` composes dependencies, handles shutdown signals, and returns the invocation's exit status.
+- `cmd/raindrop-to-floccus` composes dependencies, handles shutdown signals, and returns the invocation's exit status.
 - `internal/clients` contains the Raindrop HTTP client and Gitea SSH/Git adapter.
 - `internal/helpers` contains configuration, logging, command execution, XBEL/state serialization, repository storage, SSH setup, and journal persistence.
 - `internal/models` contains synchronization, API, identity, and recovery contracts.
 - `internal/services` contains initialization, comparison, planning, journaled application, and the single-run worker.
 - `internal/interfaces` defines injected component boundaries.
 
-The Go application uses the standard library and installed Git/OpenSSH tools. It has no Docker or .NET dependency, HTTP health endpoint, or internal scheduling/retry loop.
+The Go application uses the standard library, the OpenTelemetry logging SDK, and installed Git/OpenSSH tools. Cron owns scheduling, and logs provide operational monitoring.
 
-## .NET handover
+## Persistent deployment data
 
-The .NET service is the predecessor and must be stopped before Go takes over. The version-1 state file is shared without conversion: Go continues the existing UUID mappings, endpoint snapshots, and generation. An unchanged first Go invocation does not initialize the account, rewrite state, or advance the generation.
-
-Go uses the existing clone, sibling `.ssh/gitea_sync_key` and `.ssh/known_hosts`, and `.git/raindrop-sync-pending.json`. The regular version-1 journal wire format is the .NET contract, including nullable `raindropId` values in pending plan mappings and the SHA-256 envelope. Confirmed pending writes and prepared finalization can resume directly in Go. Unknown in-flight outcomes remain blocked without changing the journal.
-
-Stop .NET before the handover and preserve the complete persistent clone, including local recovery files. A fresh clone cannot recover a journal left in the old volume. See [the migration procedure](README.md#migrate-from-net-to-go) and [Go configuration](src/go/README.md).
+Upgrades preserve the complete persistent clone, sibling `.ssh/gitea_sync_key`
+and `.ssh/known_hosts`, committed version-1 state, and local
+`.git/raindrop-sync-pending.json`. Existing UUID mappings, endpoint snapshots,
+generations, confirmed writes, and prepared finalization continue without
+conversion. Unknown in-flight outcomes remain blocked without changing the journal.
+See [existing installations](README.md#existing-installations) and
+[configuration](OPERATIONS.md#configuration).
 
 ## Synchronization scope
 
@@ -144,7 +146,7 @@ The serializer rejects unknown or duplicate JSON properties, invalid types, empt
 
 ## Journal and crash recovery
 
-The local journal is a strict versioned document protected by a SHA-256 checksum and written with a temporary file, disk flush, and atomic rename. Regular synchronization reads and writes the existing .NET version-1 contract. Initialization uses a version-2 wrapper in the same file to persist account-clearing progress; .NET did not journal initialization and rejects that newer format. It records the base Git revision and files, the complete plan, the expected Raindrop snapshot, confirmed IDs, any in-flight operation, and the prepared final state.
+The local journal is a strict versioned document protected by a SHA-256 checksum and written with a temporary file, disk flush, and atomic rename. Regular synchronization reads and writes the version-1 contract. Initialization uses a version-2 wrapper in the same file to persist account-clearing progress. It records the base Git revision and files, the complete plan, the expected Raindrop snapshot, confirmed IDs, any in-flight operation, and the prepared final state.
 
 Before every Raindrop write, the service records its intent. After a confirmed response, it records the returned ID and actual stored value. A restart can continue a confirmed plan without creating the same item again when the source Git revision and Raindrop snapshot are unchanged.
 

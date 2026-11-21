@@ -1,6 +1,6 @@
-# Go console worker
+# Operating guide
 
-The production successor to the .NET Raindrop.io ↔ Floccus synchronization service. Each invocation performs one synchronization attempt and exits, suitable for cron. Git and OpenSSH must be available on `PATH`.
+The Go worker synchronizes Raindrop.io with Floccus. Each invocation performs one synchronization attempt and exits, suitable for cron. Git and OpenSSH must be available on `PATH`.
 
 The worker synchronizes the root-level `bookmarks.xbel` on `main` with active Raindrop folders and bookmarks. Git wins conflicting changes. Titles and URLs are values, never identity keys: duplicates remain independent items. Raindrop-only metadata is preserved.
 
@@ -8,7 +8,7 @@ The worker synchronizes the root-level `bookmarks.xbel` on `main` with active Ra
 
 Requires Go 1.26 or later. The module uses the standard library and the official OpenTelemetry Go logging SDK/exporter.
 
-From this directory, build the Windows console application:
+From the repository root, build the Windows console application:
 
 ```powershell
 go build -o bin/raindrop-to-floccus.exe ./cmd/raindrop-to-floccus
@@ -42,17 +42,20 @@ The working directory, its sibling `.ssh` directory, and the account environment
 
 Never delete the state or recovery journal to reset the worker. Run one instance against an account/repository pair. Preserve the working directory when stopping or upgrading.
 
-The Go worker continues the .NET worker's existing schema-version-1 state without conversion or reinitialization. Preserve both endpoint snapshots, UUID mappings, numeric IDs, and the generation. Follow [the .NET-to-Go handover](../../README.md#migrate-from-net-to-go) before enabling cron. The .NET worker must remain stopped after handover.
-
-Go reuses `.git/raindrop-sync-pending.json` in the existing persistent clone and reads the .NET version-1 journal format directly. Confirmed writes and prepared finalization resume with their existing identities; an unconfirmed in-flight request remains blocked for manual recovery. The same `.ssh/gitea_sync_key` and `.ssh/known_hosts` paths preserve the existing SSH setup and host trust.
-
-Regular synchronization writes the shared version-1 journal contract. New-installation initialization uses a version-2 wrapper in that same file to retain clearing progress, which .NET did not journal. Keep the retired .NET worker stopped. Preserve the full working directory; a fresh clone does not contain a local pending journal.
+Existing schema-version-1 state and regular version-1 journals continue without
+conversion or reinitialization. Preserve endpoint snapshots, UUID mappings,
+numeric IDs, and generation. The persistent clone contains
+`.git/raindrop-sync-pending.json`; a fresh clone cannot recover that local journal.
+Confirmed writes and prepared finalization resume with their existing identities;
+unknown write outcomes require manual recovery. Preserve the sibling
+`.ssh/gitea_sync_key` and `.ssh/known_hosts` files. Initialization uses a version-2
+journal wrapper to record account-clearing progress.
 
 Every Go Raindrop mutation, including initialization, has a checksum-protected write-ahead intent and durable confirmation. Confirmed operations can resume on the next invocation without recreating items. If a request may have completed but its confirmation was not saved, automatic replay stops and the process exits with code `1`. Preserve the journal and inspect the account before manual recovery. Git commits rejected because `main` advanced are preserved under `refs/raindrop-sync/rejected/` before the plan is recalculated.
 
 ## Configuration
 
-Repository, authentication, logging, and request-timeout settings match the .NET worker. The request timeout accepts its `hh:mm:ss` format and Go durations such as `30s`.
+The request timeout accepts `hh:mm:ss` and Go durations such as `30s`.
 
 | Variable | Required | Default / limits |
 | --- | --- | --- |
@@ -98,11 +101,11 @@ No collector or Docker logging driver is needed for this native process.
 
 Planning and validation finish before side effects. Separate snapshots retain endpoint-specific normalized values. A no-op cycle preserves original XBEL bytes and does not advance state. Regenerated XBEL preserves existing sibling order and allocates new numeric IDs above both the document and historical mappings. Folder moves, bookmark evacuation, and deletions follow dependency order. The maximum folder depth is 128.
 
-See [the architecture](../../architecture.md) for the synchronization and recovery contracts.
+See [the architecture](architecture.md) for the synchronization and recovery contracts.
 
 ## Native Linux deployment
 
-The files in `deploy/` follow the dedicated-user layout used by MagisterCalendar:
+The files in `deploy/` provide the dedicated service account and native Linux layout:
 
 | Path | Purpose |
 | --- | --- |
@@ -115,7 +118,7 @@ The files in `deploy/` follow the dedicated-user layout used by MagisterCalendar
 | `/etc/cron.d/raindrop-floccus-sync` | Hourly system crontab. |
 | `/etc/logrotate.d/raindrop-floccus-sync` | Weekly rotation, eight retained logs. |
 
-Build for the target's architecture (`arm` with `GOARM=6` for Bastet):
+Build for the target's ARMv6 architecture:
 
 ```powershell
 $env:GOOS = 'linux'
@@ -137,7 +140,7 @@ sudo tail -n 50 /var/log/raindrop-floccus-sync/sync.log
 sudo cat /etc/cron.d/raindrop-floccus-sync
 ```
 
-Before upgrading, pause the cron entry and wait for the lock to be released. Preserve configuration, host trust, clone, and recovery journal. Replace the executable, verify one run under the service account, and restore the cron entry. The installer refuses an active existing cron file or different existing configuration rather than overwriting either implicitly. Remove the staged `environment` file after successful installation.
+For binary upgrades, use the [Woodpecker deployment pipeline](DEPLOYMENT.md), which preserves cron, configuration, host trust, clone, and recovery journal. The installer is for initial setup and refuses an active existing cron file or different existing configuration. Remove the staged `environment` file after successful initial installation.
 
 ## Offline verification
 
@@ -145,4 +148,3 @@ Before upgrading, pause the cron entry and wait for the lock to be released. Pre
 go vet ./...
 go build -o bin/raindrop-to-floccus.exe ./cmd/raindrop-to-floccus
 ```
-
