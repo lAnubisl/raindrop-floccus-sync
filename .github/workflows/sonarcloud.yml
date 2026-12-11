@@ -10,7 +10,7 @@ permissions:
 
 env:
   SONAR_URL: https://sonarcloud.io
-  SONAR_ORGANIZATION_NAME: lAnubisl
+  SONAR_ORGANIZATION_NAME: lanubisl
   SONAR_PROJECT_KEY: raindrop-floccus-sync
 
 jobs:
