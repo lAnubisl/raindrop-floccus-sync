@@ -12,6 +12,13 @@ import (
 	"raindrop-floccus-sync/internal/models"
 )
 
+const (
+	giteaOriginMain = "origin/main"
+	gitRevParse     = "rev-parse"
+	bookmarksFile   = "bookmarks.xbel"
+	syncStateFile   = ".raindrop-sync/state.json"
+)
+
 type GiteaSshGitClient struct {
 	Configuration models.Configuration
 	Runner        interfaces.ICommandRunner
@@ -97,7 +104,7 @@ func (g *GiteaSshGitClient) Refresh(ctx context.Context) (bool, error) {
 	if err := g.fetch(ctx); err != nil {
 		return false, err
 	}
-	result, err := g.run(ctx, g.Configuration.WorkingDirectory, "merge", "--ff-only", "origin/main")
+	result, err := g.run(ctx, g.Configuration.WorkingDirectory, "merge", "--ff-only", giteaOriginMain)
 	if err != nil {
 		return false, err
 	}
@@ -107,13 +114,13 @@ func (g *GiteaSshGitClient) Refresh(ctx context.Context) (bool, error) {
 	return false, nil
 }
 func (g *GiteaSshGitClient) Revision(ctx context.Context) (string, error) {
-	return g.git(ctx, "rev-parse", "HEAD")
+	return g.git(ctx, gitRevParse, "HEAD")
 }
 func (g *GiteaSshGitClient) Commit(ctx context.Context) error {
-	if _, err := g.git(ctx, "add", "--", "bookmarks.xbel", ".raindrop-sync/state.json"); err != nil {
+	if _, err := g.git(ctx, "add", "--", bookmarksFile, syncStateFile); err != nil {
 		return err
 	}
-	result, err := g.run(ctx, g.Configuration.WorkingDirectory, "diff", "--cached", "--quiet", "--exit-code", "--", "bookmarks.xbel", ".raindrop-sync/state.json")
+	result, err := g.run(ctx, g.Configuration.WorkingDirectory, "diff", "--cached", "--quiet", "--exit-code", "--", bookmarksFile, syncStateFile)
 	if err != nil {
 		return err
 	}
@@ -123,7 +130,7 @@ func (g *GiteaSshGitClient) Commit(ctx context.Context) error {
 	if result.ExitCode != 1 {
 		return &models.Failure{Message: "Cannot inspect staged synchronization changes.", Transient: true}
 	}
-	_, err = g.git(ctx, "commit", "--only", "-m", "Synchronize Raindrop and Floccus bookmarks", "--", "bookmarks.xbel", ".raindrop-sync/state.json")
+	_, err = g.git(ctx, "commit", "--only", "-m", "Synchronize Raindrop and Floccus bookmarks", "--", bookmarksFile, syncStateFile)
 	return err
 }
 func (g *GiteaSshGitClient) Push(ctx context.Context, base string) (bool, error) {
@@ -151,7 +158,7 @@ func (g *GiteaSshGitClient) Push(ctx context.Context, base string) (bool, error)
 	if err = g.fetch(ctx); err != nil {
 		return false, err
 	}
-	remote, err := g.git(ctx, "rev-parse", "origin/main")
+	remote, err := g.git(ctx, gitRevParse, giteaOriginMain)
 	if err != nil {
 		return false, err
 	}
@@ -161,7 +168,7 @@ func (g *GiteaSshGitClient) Push(ctx context.Context, base string) (bool, error)
 	return false, &models.Failure{Message: "Git push failed.", Transient: true}
 }
 func (g *GiteaSshGitClient) IsSynchronizationCommit(ctx context.Context, base string) (bool, error) {
-	parent, err := g.git(ctx, "rev-parse", "HEAD^")
+	parent, err := g.git(ctx, gitRevParse, "HEAD^")
 	if err != nil {
 		return false, err
 	}
@@ -179,7 +186,7 @@ func onlySynchronizationFiles(changed string) bool {
 		return false
 	}
 	for _, name := range strings.Split(changed, "\n") {
-		if name != "bookmarks.xbel" && name != ".raindrop-sync/state.json" {
+		if name != bookmarksFile && name != syncStateFile {
 			return false
 		}
 	}
@@ -189,7 +196,7 @@ func (g *GiteaSshGitClient) RestoreRemote(ctx context.Context, base string) erro
 	if err := g.fetch(ctx); err != nil {
 		return err
 	}
-	remote, err := g.git(ctx, "rev-parse", "origin/main")
+	remote, err := g.git(ctx, gitRevParse, giteaOriginMain)
 	if err != nil {
 		return err
 	}
@@ -218,9 +225,9 @@ func (g *GiteaSshGitClient) RestoreRemote(ctx context.Context, base string) erro
 		if _, err = g.git(ctx, "update-ref", "refs/raindrop-sync/rejected/"+revision, revision); err != nil {
 			return err
 		}
-		_, err = g.git(ctx, "reset", "--merge", "origin/main")
+		_, err = g.git(ctx, "reset", "--merge", giteaOriginMain)
 		return err
 	}
-	_, err = g.git(ctx, "merge", "--ff-only", "origin/main")
+	_, err = g.git(ctx, "merge", "--ff-only", giteaOriginMain)
 	return err
 }

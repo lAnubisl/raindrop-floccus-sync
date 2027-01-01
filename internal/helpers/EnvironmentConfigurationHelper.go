@@ -138,11 +138,14 @@ func validateOTLPLogsEndpoint(value string) error {
 	return nil
 }
 func readWorkingDirectory(get func(string) string, c *models.Configuration) error {
-	if os.PathSeparator == '\\' {
-		c.WorkingDirectory = filepath.Join(os.TempDir(), "raindrop-to-floccus", "repository")
-	}
 	if value := strings.TrimSpace(get("GIT_WORKING_DIRECTORY")); value != "" {
 		c.WorkingDirectory = value
+	} else if os.PathSeparator == '\\' {
+		directory, err := createSecureWorkingDirectory()
+		if err != nil {
+			return fmt.Errorf("GIT_WORKING_DIRECTORY could not be created securely")
+		}
+		c.WorkingDirectory = directory
 	}
 	absolute, err := filepath.Abs(c.WorkingDirectory)
 	if err != nil || filepath.Dir(absolute) == absolute || strings.ContainsAny(absolute, "\r\n") {
@@ -153,6 +156,9 @@ func readWorkingDirectory(get func(string) string, c *models.Configuration) erro
 		return fmt.Errorf("GIT_WORKING_DIRECTORY points to a file")
 	}
 	return nil
+}
+func createSecureWorkingDirectory() (string, error) {
+	return os.MkdirTemp("", "raindrop-to-floccus-*")
 }
 func parseTimeSpan(v string) (time.Duration, error) {
 	if d, err := time.ParseDuration(v); err == nil {
