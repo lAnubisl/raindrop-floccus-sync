@@ -31,6 +31,14 @@ func (FloccusXbelSerializer) Parse(content string) (models.XbelDocument, error) 
 		return invalid()
 	}
 	d := xml.NewDecoder(strings.NewReader(content))
+	parsed, err := parseXbelDocument(d)
+	if err != nil {
+		return invalid()
+	}
+	return parsed, nil
+}
+func parseXbelDocument(d *xml.Decoder) (models.XbelDocument, error) {
+	doc := models.XbelDocument{Items: []models.XbelItem{}}
 	seenDecl, seenType, seenRoot, closed, seenComment := false, false, false, false, false
 	ids := map[int64]bool{}
 	for {
@@ -39,81 +47,112 @@ func (FloccusXbelSerializer) Parse(content string) (models.XbelDocument, error) 
 			break
 		}
 		if err != nil {
-			return invalid()
+			return doc, err
 		}
-		switch t := tok.(type) {
-		case xml.ProcInst:
-			if seenDecl || seenRoot || seenType || t.Target != "xml" || !declarationPattern.Match(t.Inst) {
-				return invalid()
-			}
-			seenDecl = true
-		case xml.Directive:
-			if !seenDecl || seenType || seenRoot || !doctypePattern.Match(t) {
-				return invalid()
-			}
-			seenType = true
-		case xml.CharData:
-			if strings.TrimSpace(string(t)) != "" {
-				return invalid()
-			}
-		case xml.StartElement:
-			if !seenDecl || !seenType || seenRoot || t.Name.Space != "" || t.Name.Local != "xbel" {
-				return invalid()
-			}
-			seenRoot = true
-			attrs, err := xbelAttributes(t, "version")
-			if err != nil || attrs["version"] != "1.0" {
-				return invalid()
-			}
-			for {
-				child, err := d.Token()
-				if err != nil {
-					return invalid()
-				}
-				switch c := child.(type) {
-				case xml.Comment:
-					match := highestPattern.FindStringSubmatch(string(c))
-					if seenComment || len(match) != 2 {
-						return invalid()
-					}
-					n, err := strconv.ParseInt(match[1], 10, 64)
-					if err != nil || n > MaximumFloccusID {
-						return invalid()
-					}
-					doc.HighestID = n
-					seenComment = true
-				case xml.CharData:
-					if strings.TrimSpace(string(c)) != "" {
-						return invalid()
-					}
-				case xml.StartElement:
-					item, err := readXbelItem(d, c, ids, 0)
-					if err != nil {
-						return invalid()
-					}
-					doc.Items = append(doc.Items, item)
-				case xml.EndElement:
-					closed = true
-				default:
-					return invalid()
-				}
-				if closed {
-					break
-				}
-			}
-		default:
-			return invalid()
+		rootClosed, err := handleXbelTopLevelToken(d, tok, &doc, ids, &seenDecl, &seenType, &seenRoot, &seenComment)
+		if err != nil {
+			return doc, err
 		}
+		closed = closed || rootClosed
 	}
 	if !closed || !seenComment {
-		return invalid()
+		return doc, models.Fatal("unfinished document")
 	}
 	for id := range ids {
 		if id > doc.HighestID {
-			return invalid()
+			return doc, models.Fatal("ID above highest ID")
 		}
 	}
 	return doc, nil
+}
+func handleXbelTopLevelToken(d *xml.Decoder, tok xml.Token, doc *models.XbelDocument, ids map[int64]bool, seenDecl, seenType, seenRoot, seenComment *bool) (bool, error) {
+	switch t := tok.(type) {
+	case xml.ProcInst:
+		return false, handleXbelDeclaration(t, seenDecl, seenRoot, seenType)
+	case xml.Directive:
+		if err := handleXbelDoctype(t, *seenDecl, *seenRoot, seenType); err != nil {
+			return false, err
+		}
+		return false, nil
+	case xml.CharData:
+		if strings.TrimSpace(string(t)) != "" {
+			return false, models.Fatal("unexpected text")
+		}
+		return false, nil
+	case xml.StartElement:
+		return handleXbelRoot(d, t, doc, ids, seenDecl, seenType, seenRoot, seenComment)
+	}
+	return false, models.Fatal("unsupported token")
+}
+func handleXbelDeclaration(inst xml.ProcInst, seenDecl, seenRoot, seenType *bool) error {
+	if *seenDecl || *seenRoot || *seenType || inst.Target != "xml" || !declarationPattern.Match(inst.Inst) {
+		return models.Fatal("invalid declaration")
+	}
+	*seenDecl = true
+	return nil
+}
+func handleXbelDoctype(directive xml.Directive, seenDecl, seenRoot bool, seenType *bool) error {
+	if !seenDecl || *seenType || seenRoot || !doctypePattern.Match(directive) {
+		return models.Fatal("invalid doctype")
+	}
+	*seenType = true
+	return nil
+}
+func handleXbelRoot(d *xml.Decoder, start xml.StartElement, doc *models.XbelDocument, ids map[int64]bool, seenDecl, seenType, seenRoot, seenComment *bool) (bool, error) {
+	if !*seenDecl || !*seenType || *seenRoot || start.Name.Space != "" || start.Name.Local != "xbel" {
+		return false, models.Fatal("invalid root")
+	}
+	*seenRoot = true
+	attrs, err := xbelAttributes(start, "version")
+	if err != nil || attrs["version"] != "1.0" {
+		return false, models.Fatal("invalid root attributes")
+	}
+	closed, commentSeen, err := readXbelRoot(d, doc, ids, *seenComment)
+	*seenComment = commentSeen
+	return closed, err
+}
+func readXbelRoot(d *xml.Decoder, doc *models.XbelDocument, ids map[int64]bool, seenComment bool) (bool, bool, error) {
+	closed := false
+	for !closed {
+		child, err := d.Token()
+		if err != nil {
+			return false, seenComment, err
+		}
+		switch c := child.(type) {
+		case xml.Comment:
+			seenComment, err = readHighestIDComment(c, doc, seenComment)
+			if err != nil {
+				return false, seenComment, err
+			}
+		case xml.CharData:
+			if strings.TrimSpace(string(c)) != "" {
+				return false, seenComment, models.Fatal("unexpected root text")
+			}
+		case xml.StartElement:
+			item, err := readXbelItem(d, c, ids, 0)
+			if err != nil {
+				return false, seenComment, err
+			}
+			doc.Items = append(doc.Items, item)
+		case xml.EndElement:
+			closed = true
+		default:
+			return false, seenComment, models.Fatal("unsupported root token")
+		}
+	}
+	return closed, seenComment, nil
+}
+func readHighestIDComment(comment xml.Comment, doc *models.XbelDocument, seen bool) (bool, error) {
+	match := highestPattern.FindStringSubmatch(string(comment))
+	if seen || len(match) != 2 {
+		return seen, models.Fatal("invalid highest ID comment")
+	}
+	id, err := strconv.ParseInt(match[1], 10, 64)
+	if err != nil || id > MaximumFloccusID {
+		return seen, models.Fatal("invalid highest ID")
+	}
+	doc.HighestID = id
+	return true, nil
 }
 
 func xbelAttributes(start xml.StartElement, names ...string) (map[string]string, error) {
@@ -144,35 +183,54 @@ func readXbelItem(d *xml.Decoder, start xml.StartElement, ids map[int64]bool, de
 		return item, bad
 	}
 	names := []string{"id"}
-	switch start.Name.Local {
-	case "folder":
-		item.IsFolder = true
-		if depth >= 128 {
-			return item, bad
-		}
-	case "bookmark":
-		names = append(names, "href")
-	default:
-		return item, bad
+	if err := configureXbelItemKind(start.Name.Local, depth, &item, &names); err != nil {
+		return item, err
 	}
 	attrs, err := xbelAttributes(start, names...)
 	if err != nil {
 		return item, err
 	}
-	if !regexp.MustCompile(`^[0-9]+$`).MatchString(attrs["id"]) {
-		return item, bad
+	if err := readXbelItemIdentity(attrs, ids, &item); err != nil {
+		return item, err
 	}
-	item.ID, err = strconv.ParseInt(attrs["id"], 10, 64)
-	if err != nil || item.ID <= 0 || item.ID > MaximumFloccusID || ids[item.ID] {
-		return item, bad
-	}
-	ids[item.ID] = true
-	if !item.IsFolder {
-		item.URL = attrs["href"]
-		if strings.TrimSpace(item.URL) == "" {
-			return item, bad
+	return readXbelItemContents(d, ids, depth, item)
+}
+func configureXbelItemKind(name string, depth int, item *models.XbelItem, names *[]string) error {
+	switch name {
+	case "folder":
+		item.IsFolder = true
+		if depth >= 128 {
+			return fmt.Errorf("invalid XBEL item")
 		}
+	case "bookmark":
+		*names = append(*names, "href")
+	default:
+		return fmt.Errorf("invalid XBEL item")
 	}
+	return nil
+}
+func readXbelItemIdentity(attrs map[string]string, ids map[int64]bool, item *models.XbelItem) error {
+	bad := fmt.Errorf("invalid XBEL item")
+	if !regexp.MustCompile(`^[0-9]+$`).MatchString(attrs["id"]) {
+		return bad
+	}
+	id, err := strconv.ParseInt(attrs["id"], 10, 64)
+	if err != nil || id <= 0 || id > MaximumFloccusID || ids[id] {
+		return bad
+	}
+	item.ID = id
+	ids[id] = true
+	if item.IsFolder {
+		return nil
+	}
+	item.URL = attrs["href"]
+	if strings.TrimSpace(item.URL) == "" {
+		return bad
+	}
+	return nil
+}
+func readXbelItemContents(d *xml.Decoder, ids map[int64]bool, depth int, item models.XbelItem) (models.XbelItem, error) {
+	bad := fmt.Errorf("invalid XBEL item")
 	hasTitle := false
 	for {
 		tok, err := d.Token()
@@ -186,31 +244,14 @@ func readXbelItem(d *xml.Decoder, start xml.StartElement, ids map[int64]bool, de
 			}
 		case xml.StartElement:
 			if !hasTitle {
-				if t.Name.Space != "" || t.Name.Local != "title" || len(t.Attr) != 0 {
-					return item, bad
+				title, err := readXbelItemTitle(d, t)
+				if err != nil {
+					return item, err
 				}
-				var title strings.Builder
-				for {
-					v, err := d.Token()
-					if err != nil {
-						return item, err
-					}
-					if _, ok := v.(xml.EndElement); ok {
-						break
-					}
-					txt, ok := v.(xml.CharData)
-					if !ok {
-						return item, bad
-					}
-					title.Write(txt)
-				}
-				item.Title = title.String()
+				item.Title = title
 				hasTitle = true
 			} else {
-				if !item.IsFolder {
-					return item, bad
-				}
-				child, err := readXbelItem(d, t, ids, depth+1)
+				child, err := readXbelItemChild(d, t, ids, depth, item.IsFolder)
 				if err != nil {
 					return item, err
 				}
@@ -225,6 +266,33 @@ func readXbelItem(d *xml.Decoder, start xml.StartElement, ids map[int64]bool, de
 			return item, bad
 		}
 	}
+}
+func readXbelItemTitle(d *xml.Decoder, start xml.StartElement) (string, error) {
+	if start.Name.Space != "" || start.Name.Local != "title" || len(start.Attr) != 0 {
+		return "", fmt.Errorf("invalid XBEL item")
+	}
+	var title strings.Builder
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			return "", err
+		}
+		if _, ok := tok.(xml.EndElement); ok {
+			return title.String(), nil
+		}
+		text, ok := tok.(xml.CharData)
+		if !ok {
+			return "", fmt.Errorf("invalid XBEL item")
+		}
+		title.Write(text)
+	}
+}
+func readXbelItemChild(d *xml.Decoder, start xml.StartElement, ids map[int64]bool, depth int, isFolder bool) (models.XbelItem, error) {
+	item := models.XbelItem{}
+	if !isFolder {
+		return item, fmt.Errorf("invalid XBEL item")
+	}
+	return readXbelItem(d, start, ids, depth+1)
 }
 func (s FloccusXbelSerializer) Serialize(doc models.XbelDocument) (string, error) {
 	if err := validateXbelDocument(doc); err != nil {
@@ -268,27 +336,34 @@ func validateXbelDocument(doc models.XbelDocument) error {
 		return bad
 	}
 	ids := map[int64]bool{}
-	var validate func([]models.XbelItem, int) error
-	validate = func(items []models.XbelItem, depth int) error {
-		for _, item := range items {
-			if item.ID <= 0 || item.ID > doc.HighestID || ids[item.ID] || !validXMLString(item.Title) {
-				return bad
-			}
-			ids[item.ID] = true
-			if item.IsFolder {
-				if depth >= 128 || item.Children == nil || item.URL != "" {
-					return bad
-				}
-				if err := validate(item.Children, depth+1); err != nil {
-					return err
-				}
-			} else if strings.TrimSpace(item.URL) == "" || !validXMLString(item.URL) || len(item.Children) != 0 {
-				return bad
-			}
+	return validateXbelItems(doc.Items, 0, doc.HighestID, ids, bad)
+}
+func validateXbelItems(items []models.XbelItem, depth int, highestID int64, ids map[int64]bool, bad error) error {
+	for _, item := range items {
+		if err := validateXbelItem(item, depth, highestID, ids, bad); err != nil {
+			return err
 		}
-		return nil
 	}
-	return validate(doc.Items, 0)
+	return nil
+}
+func validateXbelItem(item models.XbelItem, depth int, highestID int64, ids map[int64]bool, bad error) error {
+	if item.ID <= 0 || item.ID > highestID || ids[item.ID] || !validXMLString(item.Title) {
+		return bad
+	}
+	ids[item.ID] = true
+	if item.IsFolder {
+		return validateXbelFolder(item, depth, highestID, ids, bad)
+	}
+	if strings.TrimSpace(item.URL) == "" || !validXMLString(item.URL) || len(item.Children) != 0 {
+		return bad
+	}
+	return nil
+}
+func validateXbelFolder(item models.XbelItem, depth int, highestID int64, ids map[int64]bool, bad error) error {
+	if depth >= 128 || item.Children == nil || item.URL != "" {
+		return bad
+	}
+	return validateXbelItems(item.Children, depth+1, highestID, ids, bad)
 }
 func validXMLString(value string) bool {
 	if !utf8.ValidString(value) {
