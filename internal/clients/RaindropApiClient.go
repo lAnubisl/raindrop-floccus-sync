@@ -37,13 +37,9 @@ func (c *RaindropApiClient) send(ctx context.Context, method, path string, body 
 		return nil, ctx.Err()
 	}
 	write := method != http.MethodGet
-	var payload []byte
-	var err error
-	if body != nil {
-		payload, err = json.Marshal(body)
-		if err != nil {
-			return nil, fmt.Errorf("invalid API request")
-		}
+	payload, err := marshalRequestPayload(body)
+	if err != nil {
+		return nil, err
 	}
 	for {
 		if err = waitUntil(ctx, c.nextRequest); err != nil {
@@ -52,64 +48,98 @@ func (c *RaindropApiClient) send(ctx context.Context, method, path string, body 
 		if err = ctx.Err(); err != nil {
 			return nil, err
 		}
-		requestCtx := ctx
-		if write {
-			requestCtx = context.WithoutCancel(ctx)
-		}
-		request, err := http.NewRequestWithContext(requestCtx, method, c.root+path, bytes.NewReader(payload))
+		result, retry, err := c.sendOnce(ctx, method, path, payload, body != nil, write, allowEmpty)
 		if err != nil {
-			return nil, fmt.Errorf("invalid API endpoint")
+			return nil, err
 		}
-		request.Header.Set("Authorization", "Bearer "+c.token)
-		request.Header.Set("Accept", "application/json")
-		if body != nil {
-			request.Header.Set("Content-Type", "application/json")
-		}
-		response, err := c.client.Do(request)
-		if err != nil {
-			if !write && ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, &models.Failure{Message: "Raindrop request failed or timed out.", Transient: true, OutcomeUnknown: write}
-		}
-		retry := retryAfter(response.Header)
-		if response.StatusCode == 429 || response.Header.Get("X-RateLimit-Remaining") == "0" {
-			delay := retry
-			if delay < 0 {
-				delay = time.Minute
-			}
-			next := time.Now().Add(delay)
-			if next.After(c.nextRequest) {
-				c.nextRequest = next
-			}
-		}
-		if response.StatusCode == 429 && write {
-			_ = response.Body.Close()
+		if retry {
 			continue
-		}
-		if response.StatusCode < 200 || response.StatusCode >= 300 {
-			_ = response.Body.Close()
-			transient := response.StatusCode == 408 || response.StatusCode == 429 || response.StatusCode >= 500
-			return nil, &models.Failure{Message: fmt.Sprintf("Raindrop returned HTTP %d.", response.StatusCode), Status: response.StatusCode, Transient: transient, Fatal: response.StatusCode == 401 || response.StatusCode == 403, OutcomeUnknown: write && transient, RetryAfter: max(0, retry)}
-		}
-		if response.StatusCode == 204 {
-			_ = response.Body.Close()
-			if allowEmpty {
-				return nil, nil
-			}
-			return nil, invalidResponse(write)
-		}
-		data, readErr := io.ReadAll(io.LimitReader(response.Body, 16*1024*1024+1))
-		_ = response.Body.Close()
-		if readErr != nil || len(data) > 16*1024*1024 {
-			return nil, invalidResponse(write)
-		}
-		var result map[string]json.RawMessage
-		if json.Unmarshal(data, &result) != nil || !bytes.Equal(bytes.TrimSpace(result["result"]), []byte("true")) {
-			return nil, invalidResponse(write)
 		}
 		return result, nil
 	}
+}
+func marshalRequestPayload(body any) ([]byte, error) {
+	if body == nil {
+		return nil, nil
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("invalid API request")
+	}
+	return payload, nil
+}
+func (c *RaindropApiClient) sendOnce(ctx context.Context, method, path string, payload []byte, hasBody, write, allowEmpty bool) (map[string]json.RawMessage, bool, error) {
+	requestCtx := ctx
+	if write {
+		requestCtx = context.WithoutCancel(ctx)
+	}
+	request, err := http.NewRequestWithContext(requestCtx, method, c.root+path, bytes.NewReader(payload))
+	if err != nil {
+		return nil, false, fmt.Errorf("invalid API endpoint")
+	}
+	setRequestHeaders(request, c.token, hasBody)
+	response, err := c.client.Do(request)
+	if err != nil {
+		return nil, false, requestFailure(ctx, write)
+	}
+	retry := retryAfter(response.Header)
+	c.updateRequestDelay(response, retry)
+	if response.StatusCode == 429 && write {
+		_ = response.Body.Close()
+		return nil, true, nil
+	}
+	result, err := readAPIResponse(response, retry, allowEmpty, write)
+	return result, false, err
+}
+func setRequestHeaders(request *http.Request, token string, hasBody bool) {
+	request.Header.Set("Authorization", "Bearer "+token)
+	request.Header.Set("Accept", "application/json")
+	if hasBody {
+		request.Header.Set("Content-Type", "application/json")
+	}
+}
+func requestFailure(ctx context.Context, write bool) error {
+	if !write && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return &models.Failure{Message: "Raindrop request failed or timed out.", Transient: true, OutcomeUnknown: write}
+}
+func (c *RaindropApiClient) updateRequestDelay(response *http.Response, retry time.Duration) {
+	if response.StatusCode != 429 && response.Header.Get("X-RateLimit-Remaining") != "0" {
+		return
+	}
+	delay := retry
+	if delay < 0 {
+		delay = time.Minute
+	}
+	next := time.Now().Add(delay)
+	if next.After(c.nextRequest) {
+		c.nextRequest = next
+	}
+}
+func readAPIResponse(response *http.Response, retry time.Duration, allowEmpty, write bool) (map[string]json.RawMessage, error) {
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		_ = response.Body.Close()
+		transient := response.StatusCode == 408 || response.StatusCode == 429 || response.StatusCode >= 500
+		return nil, &models.Failure{Message: fmt.Sprintf("Raindrop returned HTTP %d.", response.StatusCode), Status: response.StatusCode, Transient: transient, Fatal: response.StatusCode == 401 || response.StatusCode == 403, OutcomeUnknown: write && transient, RetryAfter: max(0, retry)}
+	}
+	if response.StatusCode == 204 {
+		_ = response.Body.Close()
+		if allowEmpty {
+			return nil, nil
+		}
+		return nil, invalidResponse(write)
+	}
+	data, readErr := io.ReadAll(io.LimitReader(response.Body, 16*1024*1024+1))
+	_ = response.Body.Close()
+	if readErr != nil || len(data) > 16*1024*1024 {
+		return nil, invalidResponse(write)
+	}
+	var result map[string]json.RawMessage
+	if json.Unmarshal(data, &result) != nil || !bytes.Equal(bytes.TrimSpace(result["result"]), []byte("true")) {
+		return nil, invalidResponse(write)
+	}
+	return result, nil
 }
 func invalidResponse(write bool) error {
 	return &models.Failure{Message: "The Raindrop response is incomplete, inconsistent or malformed.", Transient: true, OutcomeUnknown: write}
