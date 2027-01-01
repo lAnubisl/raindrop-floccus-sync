@@ -76,11 +76,13 @@ func ReadConfiguration(get func(string) string) (models.Configuration, error) {
 			return c, fmt.Errorf("LOG_LEVEL must be Information, Warning or Error")
 		}
 	}
-	if os.PathSeparator == '\\' {
-		c.WorkingDirectory = filepath.Join(os.TempDir(), "raindrop-to-floccus", "repository")
-	}
 	if v := strings.TrimSpace(get("GIT_WORKING_DIRECTORY")); v != "" {
 		c.WorkingDirectory = v
+	} else if os.PathSeparator == '\\' {
+		c.WorkingDirectory, err = createSecureWorkingDirectory()
+		if err != nil {
+			return c, fmt.Errorf("GIT_WORKING_DIRECTORY could not be created securely")
+		}
 	}
 	c.WorkingDirectory, err = filepath.Abs(c.WorkingDirectory)
 	if err != nil || filepath.Dir(c.WorkingDirectory) == c.WorkingDirectory || strings.ContainsAny(c.WorkingDirectory, "\r\n") {
@@ -105,6 +107,9 @@ func ReadConfiguration(get func(string) string) (models.Configuration, error) {
 		c.TelemetryServiceVersion = "development"
 	}
 	return c, nil
+}
+func createSecureWorkingDirectory() (string, error) {
+	return os.MkdirTemp("", "raindrop-to-floccus-*")
 }
 func parseTimeSpan(v string) (time.Duration, error) {
 	if d, err := time.ParseDuration(v); err == nil {
