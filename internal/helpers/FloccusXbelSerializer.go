@@ -78,6 +78,7 @@ func handleXbelTopLevelToken(d *xml.Decoder, tok xml.Token, doc *models.XbelDocu
 		if strings.TrimSpace(string(t)) != "" {
 			return false, models.Fatal("unexpected text")
 		}
+		return false, nil
 	case xml.StartElement:
 		return handleXbelRoot(d, t, doc, ids, seenDecl, seenType, seenRoot, seenComment)
 	}
@@ -289,9 +290,6 @@ func readXbelItemTitle(d *xml.Decoder, start xml.StartElement) (string, error) {
 func readXbelItemChild(d *xml.Decoder, start xml.StartElement, ids map[int64]bool, depth int, isFolder bool) (models.XbelItem, error) {
 	item := models.XbelItem{}
 	if !isFolder {
-		return item, fmt.Errorf("invalid XBEL item")
-	}
-	if start.Name.Space != "" || start.Name.Local != "folder" {
 		return item, fmt.Errorf("invalid XBEL item")
 	}
 	return readXbelItem(d, start, ids, depth+1)
